@@ -1,23 +1,21 @@
 """
 KeoBot - Discord assistant for Keo's Minecraft community.
-Uses NVIDIA NIM (OpenAI-compatible) with Kimi K2.5 for AI responses.
+Uses Gemini for AI responses, with native Google Search grounding
+and url_context for reading pages. Single provider, no external tools.
 """
 
 import asyncio
-import json
 import os
 import logging
-import subprocess
 from collections import defaultdict
-from pathlib import Path
 import time
-
-import re
 
 import discord
 import requests
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
 from system_prompt import get_system_prompt
 
@@ -32,18 +30,13 @@ log = logging.getLogger("keobot")
 load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
-if not NVIDIA_API_KEY:
-    raise RuntimeError("NVIDIA_API_KEY is not set. Check your .env file.")
 
-# Base URL del gateway NVIDIA NIM (OpenAI-compatible). Configurable por si cambia.
-NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
-
-FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
-if not FIRECRAWL_API_KEY:
-    log.warning(
-        "FIRECRAWL_API_KEY no está configurada; la búsqueda web fallará hasta agregarla al .env"
-    )
+# Único proveedor de IA: Gemini. Hace la conversación, la búsqueda
+# (google_search) y la lectura de páginas (url_context).
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+if not GEMINI_API_KEY or GEMINI_API_KEY.startswith("your_"):
+    raise RuntimeError("GEMINI_API_KEY is not set. Check your .env file.")
 
 ALLOWED_CHANNELS_RAW = os.getenv("ALLOWED_CHANNELS", "")
 ADMIN_ROLE = os.getenv("ADMIN_ROLE", "Admin")
@@ -68,12 +61,13 @@ if ALLOWED_BOT_IDS_RAW.strip():
         if bot_id.isdigit():
             ALLOWED_BOT_IDS.add(int(bot_id))
 
-# ── NVIDIA NIM Client / Models ───────────────────────────────
-# Modelo principal configurable según lo disponible en tu cuenta NVIDIA NIM.
-NVIDIA_MODELS = [
-    os.getenv("NVIDIA_MODEL", "moonshotai/kimi-k2.5"),
-]
+# ── Estado del modelo ────────────────────────────────────────
 last_used_model = "Ninguno"
+
+# google_search tiene cuota aparte de la del modelo y en el tier free de la
+# Gemini API suele responder 429. Si pasa, se apaga para no gastar un
+# round-trip en cada mensaje; url_context sí funciona en free.
+_search_available = True
 
 # ── Usage Statistics ─────────────────────────────────────────
 total_prompt_tokens = 0
@@ -133,452 +127,197 @@ def save_assistant_response(channel_id: int, response_text: str):
     channel_history[channel_id].append(model_content)
 
 
-def search_firecrawl(query: str) -> str:
-    """Search the web using Firecrawl v2 API and format results for the LLM."""
-    if not FIRECRAWL_API_KEY:
-        return "La búsqueda web no está configurada (falta FIRECRAWL_API_KEY)."
-    try:
-        url = "https://api.firecrawl.dev/v2/search"
-        headers = {
-            "Authorization": f"Bearer {FIRECRAWL_API_KEY}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "query": query,
-            "limit": 3,
-            "sources": ["web"],
-            # Pide un resumen scrapeado de cada resultado para dar contexto al modelo
-            "scrapeOptions": {"formats": [{"type": "summary"}]},
-        }
-        log.info("Querying Firecrawl search: '%s'", query)
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
-        response.raise_for_status()
-        data = response.json()
-
-        # v2 devuelve los resultados web en data["web"] (o data["data"]["web"])
-        body = data.get("data", data)
-        results = body.get("web") or body.get("results") or []
-        if not results:
-            return "No se encontraron resultados en internet."
-
-        formatted = ["Resultados web:"]
-        for idx, item in enumerate(results, 1):
-            title = item.get("title", "Sin título")
-            link = item.get("url", "")
-            content = item.get("summary") or item.get("description", "")
-            formatted.append(f"{idx}. {title}\n   URL: {link}\n   Contenido: {content}")
-
-        return "\n".join(formatted)
-    except Exception as e:
-        log.error("Firecrawl search failed: %s", e)
-        return f"Error al buscar en internet: {e}"
+# ── Gemini ───────────────────────────────────────────────────
+# Un solo proveedor. Gemini hace la búsqueda (google_search) y la lectura de
+# páginas (url_context) de forma nativa, así que ya no hay herramientas propias
+# ni dispatcher de tool calls: eso vivía aquí cuando el cerebro era NVIDIA NIM.
+_gemini_client = None
 
 
-def search_reddit(query: str) -> str:
-    """Search Reddit's public JSON API for threads (no auth needed)."""
-    try:
-        url = "https://www.reddit.com/search.json"
-        params = {"q": query, "limit": 5, "sort": "relevance", "t": "all"}
-        headers = {"User-Agent": "KeoBot/1.0 (Minecraft Discord assistant)"}
-        log.info("Querying Reddit search: '%s'", query)
-        response = requests.get(url, params=params, headers=headers, timeout=15)
-        response.raise_for_status()
-        data = response.json()
-
-        posts = data.get("data", {}).get("children", [])
-        if not posts:
-            return "No se encontraron hilos de Reddit para esa búsqueda."
-
-        formatted = ["Hilos de Reddit encontrados:"]
-        for idx, post in enumerate(posts, 1):
-            p = post.get("data", {})
-            title = p.get("title", "Sin título")
-            subreddit = p.get("subreddit_name_prefixed", "")
-            permalink = p.get("permalink", "")
-            selftext = (p.get("selftext", "") or "")[:400]
-            score = p.get("score", 0)
-            link = f"https://www.reddit.com{permalink}"
-            formatted.append(
-                f"{idx}. [{subreddit}] {title} (score: {score})\n"
-                f"   URL: {link}\n"
-                f"   {selftext}".rstrip()
-            )
-        return "\n".join(formatted)
-    except Exception as e:
-        log.error("Reddit search failed: %s", e)
-        return f"Error al buscar en Reddit: {e}"
+def _get_gemini() -> genai.Client:
+    """Cliente de Gemini reutilizado entre peticiones (lazy)."""
+    global _gemini_client
+    if _gemini_client is None:
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    return _gemini_client
 
 
-def fetch_url(url: str) -> str:
-    """Fetch a web page and return cleaned text content (max ~4000 chars)."""
-    try:
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
-        headers = {"User-Agent": "Mozilla/5.0 (KeoBot; Minecraft Discord assistant)"}
-        log.info("Fetching URL: %s", url)
-        response = requests.get(url, headers=headers, timeout=15)
-        response.raise_for_status()
+def _fetch_image_part(url: str) -> types.Part:
+    """Descarga una imagen de Discord y la vuelve un Part inline.
 
-        text = response.text
-        # Quitar scripts/estilos y tags para dejar texto legible
-        text = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", text)
-        text = re.sub(r"(?is)<br\s*/?>", "\n", text)
-        text = re.sub(r"(?is)</(p|div|li|h[1-6]|tr)>", "\n", text)
-        text = re.sub(r"(?s)<[^>]+>", " ", text)
-        # Decodificar entidades HTML comunes
-        import html as _html
-
-        text = _html.unescape(text)
-        # Colapsar espacios en blanco
-        text = re.sub(r"[ \t]+", " ", text)
-        text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
-
-        if not text:
-            return "La página no devolvió contenido de texto legible."
-        return f"Contenido de {url}:\n{text[:4000]}"
-    except Exception as e:
-        log.error("Fetch URL failed: %s", e)
-        return f"Error al leer la página: {e}"
-
-
-def get_tiktok_info(url: str) -> str:
-    """Get metadata (title, description) of a TikTok/video URL via yt-dlp."""
-    try:
-        log.info("Fetching TikTok/video info: %s", url)
-        result = subprocess.run(
-            ["yt-dlp", "--dump-json", "--no-playlist", "--skip-download", url],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if result.returncode != 0:
-            return f"No se pudo obtener info del video: {result.stderr[:200]}"
-
-        info = json.loads(result.stdout)
-        title = info.get("title", "Sin título")
-        desc = (info.get("description", "") or "")[:800]
-        uploader = info.get("uploader", info.get("channel", "?"))
-        duration = info.get("duration", 0)
-        return (
-            f"Info del video:\n"
-            f"- Autor: {uploader}\n"
-            f"- Título: {title}\n"
-            f"- Duración: {duration}s\n"
-            f"- Descripción: {desc}"
-        )
-    except FileNotFoundError:
-        return "yt-dlp no está instalado en el servidor."
-    except subprocess.TimeoutExpired:
-        return "Tiempo agotado obteniendo info del video."
-    except Exception as e:
-        log.error("TikTok info failed: %s", e)
-        return f"Error al obtener info del video: {e}"
-
-
-# Mapa nombre -> función para el dispatcher de tool calls
-TOOL_FUNCTIONS = {
-    "search_web": lambda a: search_firecrawl(a.get("query", "")),
-    "search_reddit": lambda a: search_reddit(a.get("query", "")),
-    "fetch_url": lambda a: fetch_url(a.get("url", "")),
-    "get_tiktok_info": lambda a: get_tiktok_info(a.get("url", "")),
-}
-
-
-def _strip_tool_tags(text: str) -> str:
-    """Elimina tool calls crudos y razonamiento interno de la respuesta.
-
-    Estas etiquetas no deben llegar nunca al chat del usuario.
+    Gemini no acepta URLs remotas de imagen dentro de contents (a diferencia
+    del formato de OpenAI que usaba NVIDIA), así que hay que mandar los bytes.
     """
-    if not text:
-        return text
-    # Quitar bloques de razonamiento <think>...</think> de modelos 'thinking'.
-    # Si el bloque quedó sin cerrar, elimina desde <think> hasta el final.
-    text = re.sub(
-        r"<think>.*?(?:</think>|$)", "", text, flags=re.DOTALL | re.IGNORECASE
-    )
-    # Quitar una etiqueta </think> huérfana (cuando el <think> no vino en el texto)
-    text = re.sub(r"</?think>", "", text, flags=re.IGNORECASE)
-    # Quitar secciones completas de tool call
-    text = re.sub(
-        r"<\|tool_calls?_section_begin\|>.*?(?:<\|tool_calls?_section_end\|>|$)",
-        "",
-        text,
-        flags=re.DOTALL,
-    )
-    text = re.sub(
-        r"<\|tool_call_begin\|>.*?(?:<\|tool_call_end\|>|$)", "", text, flags=re.DOTALL
-    )
-    # Quitar cualquier etiqueta <|...|> residual
-    text = re.sub(r"<\|[^|]*\|>", "", text)
-    # Quitar restos tipo 'functions.search_tavily:6 {"query": ...}'
-    text = re.sub(r"functions\.\w+(?::\d+)?\s*(\{.*\})?", "", text, flags=re.DOTALL)
-    return text.strip()
+    resp = requests.get(url, timeout=30)
+    resp.raise_for_status()
+    mime = resp.headers.get("Content-Type", "image/png").split(";")[0].strip()
+    return types.Part.from_bytes(data=resp.content, mime_type=mime)
+
+
+def _to_gemini_contents(history: list[dict]) -> list[types.Content]:
+    """Convierte el historial (formato estilo OpenAI) a contents de Gemini.
+
+    El historial se sigue guardando en el formato viejo para no tocar
+    build_contents/save_assistant_response; la traducción se hace aquí.
+    """
+    out: list[types.Content] = []
+    for entry in history:
+        role = "model" if entry.get("role") == "assistant" else "user"
+        raw = entry.get("content")
+        parts: list[types.Part] = []
+
+        if isinstance(raw, str):
+            if raw.strip():
+                parts.append(types.Part.from_text(text=raw))
+        elif isinstance(raw, list):
+            for piece in raw:
+                if not isinstance(piece, dict):
+                    continue
+                if piece.get("type") == "text" and piece.get("text", "").strip():
+                    parts.append(types.Part.from_text(text=piece["text"]))
+                elif piece.get("type") == "image_url":
+                    img_url = (piece.get("image_url") or {}).get("url", "")
+                    if not img_url:
+                        continue
+                    try:
+                        parts.append(_fetch_image_part(img_url))
+                    except Exception as e:
+                        log.warning("No se pudo descargar la imagen: %s", e)
+
+        if parts:
+            out.append(types.Content(role=role, parts=parts))
+    return out
+
+
+def _grounding_sources(response, limit: int = 3) -> list[str]:
+    """Extrae las URLs citadas por el grounding de una respuesta de Gemini.
+
+    El esquema no se hardcodea a propósito: se recorre la estructura buscando
+    claves url/uri para no romperse si Google la cambia.
+    """
+    urls: list[str] = []
+
+    def walk(node):
+        if len(urls) >= limit:
+            return
+        if isinstance(node, dict):
+            for key, val in node.items():
+                if (
+                    key in ("url", "uri")
+                    and isinstance(val, str)
+                    and val.startswith("http")
+                ):
+                    if val not in urls:
+                        urls.append(val)
+                else:
+                    walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    try:
+        for cand in getattr(response, "candidates", None) or []:
+            meta = getattr(cand, "grounding_metadata", None)
+            if meta is None:
+                continue
+            walk(meta.model_dump() if hasattr(meta, "model_dump") else meta)
+    except Exception as e:
+        log.warning("No se pudieron extraer fuentes del grounding: %s", e)
+    return urls[:limit]
 
 
 async def ask_llm(channel_id: int, user_message: str | list) -> str:
-    """Send a message to NVIDIA NIM with fallback models and optional web search."""
+    """Manda el mensaje a Gemini. Un solo proveedor, sin cadena de fallback.
+
+    Gemini resuelve la búsqueda (google_search) y la lectura de páginas
+    (url_context) de forma nativa, así que no hay bucle de tool calls: la
+    respuesta que vuelve ya viene fundamentada y con sus fuentes.
+    """
     global last_used_model
-    contents = build_contents(channel_id, user_message)
-    current_user_message = contents[-1]
+
+    if not GEMINI_API_KEY:
+        return "No tengo GEMINI_API_KEY configurada, no puedo responder ⚠️"
+
+    history = build_contents(channel_id, user_message)
 
     def _discard_expiring_images():
-        content = current_user_message.get("content")
-        if not isinstance(content, list):
-            return
-        text_parts = [
-            part.get("text", "") for part in content if part.get("type") == "text"
-        ]
-        current_user_message["content"] = "\n".join(text_parts)
-
-    # Herramientas de function calling disponibles para el modelo
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "search_web",
-                "description": "Busca en internet información en tiempo real sobre Minecraft: mods, launchers, shaders, tutoriales, versiones, noticias o dudas técnicas. Úsalo cuando no tengas la información con certeza.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "La consulta de búsqueda detallada en español",
-                        }
-                    },
-                    "required": ["query"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "search_reddit",
-                "description": "Busca hilos en Reddit. Útil para errores técnicos complejos de Minecraft (crashes de Java, conflictos de mods, shaders, optimización) donde la comunidad ya publicó soluciones. Devuelve títulos, enlaces y extractos.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Términos de búsqueda, preferiblemente en inglés para mejores resultados técnicos (ej: 'minecraft fabric sodium crash exit code 1')",
-                        }
-                    },
-                    "required": ["query"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "fetch_url",
-                "description": "Lee el contenido de texto de una página web concreta (documentación, hilo de Reddit, wiki, página de un mod en Modrinth/CurseForge). Úsalo para leer en detalle un enlace que ya conoces o que apareció en una búsqueda.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "La URL completa a leer",
-                        }
-                    },
-                    "required": ["url"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_tiktok_info",
-                "description": "Obtiene metadatos (autor, título, descripción, duración) de un enlace de video de TikTok/YouTube. Úsalo cuando un usuario comparte un enlace de video y pregunta de qué trata.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "La URL del video de TikTok o YouTube",
-                        }
-                    },
-                    "required": ["url"],
-                },
-            },
-        },
-    ]
-
-    def _call_nvidia_nim(model_name, messages, use_tools=False):
-        invoke_url = f"{NVIDIA_BASE_URL.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {NVIDIA_API_KEY}",
-            "Accept": "application/json",
-        }
-        payload = {
-            "model": model_name,
-            "messages": messages,
-            "max_tokens": 4096,
-            "temperature": 0.7,
-            "top_p": 0.9,
-            "stream": False,
-        }
-        if use_tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        log.info(
-            "Sending request to NVIDIA NIM (model: %s, tools: %s)...",
-            model_name,
-            use_tools,
-        )
-        # Timeout amplio: los modelos 'thinking' razonan antes de responder y
-        # el gateway puede encolar en horas pico.
-        response = requests.post(invoke_url, headers=headers, json=payload, timeout=120)
-        response.raise_for_status()
-        return response.json()
-
-    def _account_usage(res_json):
-        if "usage" in res_json:
-            usage = res_json["usage"]
-            record_api_usage(
-                usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        # Los enlaces del CDN de Discord caducan: en el historial guardamos solo
+        # el texto para que los turnos siguientes no fallen al descargarlos.
+        last = history[-1]
+        content = last.get("content")
+        if isinstance(content, list):
+            last["content"] = "\n".join(
+                p.get("text", "") for p in content if p.get("type") == "text"
             )
 
-    async def _run_tool(name: str, args: dict) -> str:
-        func = TOOL_FUNCTIONS.get(name)
-        if not func:
-            return f"Herramienta '{name}' no disponible."
-        return await asyncio.to_thread(func, args)
+    global _search_available
 
-    MAX_TOOL_ROUNDS = 4  # Evita loops infinitos de tool calls
+    def _make_config(use_search: bool) -> types.GenerateContentConfig:
+        tools = [types.Tool(url_context=types.UrlContext())]
+        if use_search:
+            tools.insert(0, types.Tool(google_search=types.GoogleSearch()))
+        return types.GenerateContentConfig(
+            system_instruction=get_system_prompt(),
+            tools=tools,
+            temperature=0.7,
+            max_output_tokens=4096,
+        )
 
-    last_error = None
-    for model_name in NVIDIA_MODELS:
+    def _generate(contents, use_search: bool):
+        return _get_gemini().models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=_make_config(use_search),
+        )
+
+    try:
+        contents = await asyncio.to_thread(_to_gemini_contents, history)
+        log.info(
+            "Enviando petición a Gemini (modelo: %s, búsqueda: %s)...",
+            GEMINI_MODEL,
+            _search_available,
+        )
         try:
-            system_prompt = get_system_prompt()
-            messages = [{"role": "system", "content": system_prompt}] + contents
-
-            reply = ""
-            for round_idx in range(MAX_TOOL_ROUNDS):
-                use_tools = True
-                try:
-                    res_json = await asyncio.to_thread(
-                        _call_nvidia_nim, model_name, messages, True
-                    )
-                except Exception as tool_err:
-                    log.warning(
-                        "Tool calling failed for model %s: %s. Trying without tools.",
-                        model_name,
-                        tool_err,
-                    )
-                    res_json = await asyncio.to_thread(
-                        _call_nvidia_nim, model_name, messages, False
-                    )
-                    use_tools = False
-
-                _account_usage(res_json)
-                message = res_json["choices"][0]["message"]
-
-                # Tool calls estándar (OpenAI-style)
-                if use_tools and message.get("tool_calls"):
-                    messages.append(message)
-                    for tool_call in message["tool_calls"]:
-                        fname = tool_call["function"]["name"]
-                        try:
-                            fargs = json.loads(
-                                tool_call["function"]["arguments"] or "{}"
-                            )
-                        except json.JSONDecodeError:
-                            fargs = {}
-                        log.info("Model requested tool '%s' args=%s", fname, fargs)
-                        result = await _run_tool(fname, fargs)
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tool_call["id"],
-                                "name": fname,
-                                "content": result,
-                            }
-                        )
-                    continue  # otra ronda: el modelo procesa los resultados
-
-                reply = message.get("content") or ""
-
-                # Fallback: algunos modelos emiten los tool calls como
-                # texto crudo con etiquetas <|...|>, y a veces con JSON malformado
-                # (comillas sin escapar). Detectamos ampliamente y extraemos el
-                # argumento aunque el JSON no parsee.
-                if (
-                    "<|tool_call" in reply
-                    or "tool_calls_section" in reply
-                    or "functions." in reply
-                ):
-                    # Nombre de la función: functions.<nombre>[:id]
-                    name_match = re.search(r"functions\.(\w+)", reply)
-                    fname = name_match.group(1) if name_match else "search_web"
-                    if fname not in TOOL_FUNCTIONS:
-                        fname = "search_web"
-
-                    # Bloque de argumentos tras la etiqueta (o todo el texto)
-                    arg_match = re.search(
-                        r"<\|tool_call_argument_begin\|>\s*(\{.*)", reply, re.DOTALL
-                    )
-                    raw_args = arg_match.group(1) if arg_match else reply
-                    raw_args = re.split(r"<\|tool_call", raw_args)[0].strip()
-
-                    fargs = {}
-                    try:
-                        fargs = json.loads(raw_args)
-                    except Exception:
-                        # JSON roto: extraer el valor de query/url a mano.
-                        val_match = re.search(
-                            r'"(?:query|url)"\s*:\s*"(.+?)"\s*\}?\s*$',
-                            raw_args,
-                            re.DOTALL,
-                        )
-                        if val_match:
-                            key = (
-                                "url"
-                                if fname in ("fetch_url", "get_tiktok_info")
-                                else "query"
-                            )
-                            fargs = {key: val_match.group(1).strip()}
-
-                    if fargs:
-                        log.info("Parsed raw tool call '%s' args=%s", fname, fargs)
-                        result = await _run_tool(fname, fargs)
-                        messages.append({"role": "assistant", "content": reply})
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": f"[Resultado de la herramienta '{fname}']:\n{result}\n\nResponde al usuario en lenguaje natural usando esta información. NO incluyas etiquetas de tool call.",
-                            }
-                        )
-                        reply = ""
-                        continue  # otra ronda con el resultado inyectado
-                    else:
-                        log.warning(
-                            "No se pudo extraer args del tool call crudo; se limpiará el texto."
-                        )
-
-                break  # respuesta final sin más tool calls
-
-            # Red de seguridad: nunca dejar pasar etiquetas de tool call al chat.
-            reply = _strip_tool_tags(reply)
-
-            if reply:
-                log.info(
-                    "Response received successfully from NVIDIA NIM model: %s",
-                    model_name,
-                )
-                last_used_model = model_name
-                save_assistant_response(channel_id, reply)
-                _discard_expiring_images()
-                return reply
-
+            response = await asyncio.to_thread(_generate, contents, _search_available)
         except Exception as e:
-            log.error("Model %s failed: %s", model_name, e)
-            last_error = e
-            continue
+            # google_search tiene cuota propia; en el tier free da 429 aunque
+            # el modelo responda bien sin él. Degradamos en vez de quedarnos
+            # mudos, y lo apagamos para no repetir el round-trip fallido.
+            if _search_available and "RESOURCE_EXHAUSTED" in str(e):
+                log.warning(
+                    "google_search sin cuota (429). Sigo solo con url_context; "
+                    "activa facturación en AI Studio para tener búsqueda."
+                )
+                _search_available = False
+                response = await asyncio.to_thread(_generate, contents, False)
+            else:
+                raise
+    except Exception as e:
+        log.error("Gemini falló: %s", e)
+        _discard_expiring_images()
+        return "Uf, la IA no está disponible ahorita. Intenta en un ratito ⚠️"
 
-    # If all models fail
+    usage = getattr(response, "usage_metadata", None)
+    if usage:
+        record_api_usage(
+            getattr(usage, "prompt_token_count", 0) or 0,
+            getattr(usage, "candidates_token_count", 0) or 0,
+        )
+
+    reply = (getattr(response, "text", "") or "").strip()
+    if not reply:
+        _discard_expiring_images()
+        return "No supe qué responder a eso 😅"
+
+    urls = _grounding_sources(response)
+    if urls:
+        reply += "\n\nFuentes:\n" + "\n".join(f"- {u}" for u in urls)
+
+    log.info("Respuesta recibida de Gemini (%s)", GEMINI_MODEL)
+    last_used_model = GEMINI_MODEL
+    save_assistant_response(channel_id, reply)
     _discard_expiring_images()
-    log.error("All fallback models failed. Last error: %s", last_error)
-    return "Uf, los modelos de IA no están disponibles ahorita. Intenta en un ratito ⚠️"
+    return reply
 
 
 # ── Discord Bot ──────────────────────────────────────────────
@@ -610,37 +349,15 @@ async def on_ready():
 
 @tasks.loop(hours=2)
 async def periodic_reset():
-    """Cada 2h: limpia el historial de conversación y re-analiza los videos de Keo.
+    """Cada 2h: limpia el historial de conversación.
 
     El historial en memoria acumula contexto viejo mezclado entre temas y
     usuarios, lo que degrada la coherencia con el tiempo. Reiniciarlo mantiene
-    las respuestas frescas. El conocimiento de videos se recarga solo del JSON
-    en cada mensaje (get_system_prompt), así que aquí solo hay que actualizar
-    ese JSON re-corriendo el analizador.
+    las respuestas frescas. La info de videos ya no se precalcula: se busca en
+    vivo con search_keo_video (grounding de Google Search).
     """
     channel_history.clear()
     log.info("Historial de conversación reseteado (ciclo de 2h)")
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "python",
-            "video_analyzer.py",
-            "--max",
-            "5",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(Path(__file__).parent),
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
-        if proc.returncode == 0:
-            log.info("Re-análisis de videos completado (ciclo de 2h)")
-        else:
-            err = stderr.decode("utf-8", errors="replace")[:500] if stderr else "?"
-            log.warning("Re-análisis de videos falló (rc=%s): %s", proc.returncode, err)
-    except asyncio.TimeoutError:
-        log.error("Re-análisis de videos superó el tiempo límite (10 min)")
-    except Exception as e:
-        log.error("Fallo al re-analizar videos en el ciclo de 2h: %s", e)
 
 
 @periodic_reset.before_loop
@@ -818,7 +535,7 @@ async def help_command(ctx: commands.Context):
             "• Buscar soluciones en internet y Reddit\n"
             "• Leer páginas web y enlaces de videos\n"
             "• Analizar imágenes que me envíes\n"
-            "• Info sobre el contenido de Keo (videos analizados)\n"
+            "• Buscar videos de Keo y darte el enlace\n"
             "• Resolver problemas técnicos"
         ),
         inline=False,
@@ -829,7 +546,6 @@ async def help_command(ctx: commands.Context):
             "`!keo help` - Este mensaje\n"
             "`!keo clear` - Limpiar historial de conversación\n"
             "`!keo ping` - Verificar que estoy vivo\n"
-            "`!keo videos` - Ver videos analizados de Keo\n"
             "`!keo model` - Ver el modelo de IA activo"
         ),
         inline=False,
@@ -849,7 +565,7 @@ async def ping_command(ctx: commands.Context):
 async def model_command(ctx: commands.Context):
     """Show the currently active AI model."""
     await ctx.send(
-        f"🤖 El modelo de IA principal configurado es: **{NVIDIA_MODELS[0]}**\n"
+        f"🤖 El modelo de IA configurado es: **{GEMINI_MODEL}**\n"
         f"(Último modelo usado con éxito: **{last_used_model}**)"
     )
 
@@ -861,116 +577,10 @@ async def clear_command(ctx: commands.Context):
     await ctx.send("🧹 Historial de conversación limpiado para este canal.")
 
 
-@bot.command(name="videos")
-async def videos_command(ctx: commands.Context):
-    """Show analyzed video count."""
-    knowledge_file = Path(__file__).parent / "video_knowledge.json"
-    if knowledge_file.exists():
-        data = json.loads(knowledge_file.read_text(encoding="utf-8"))
-        count = len(data.get("videos", {}))
-        last = data.get("last_updated", "nunca")
-        await ctx.send(
-            f"📺 Tengo **{count}** videos de Keo analizados.\n"
-            f"Última actualización: `{last}`"
-        )
-    else:
-        await ctx.send("📺 Aún no se han analizado videos de Keo.")
-
-
-@bot.command(name="analyze")
-async def analyze_command(ctx: commands.Context, param: str = "5"):
-    """Trigger video analysis. Usage: !keo analyze [max_videos | video_url]"""
-    is_url = param.strip().startswith("http")
-
-    if is_url:
-        await ctx.send(
-            "📺 Analizando el video de TikTok proporcionado...\n"
-            "Esto puede tardar un par de minutos. Te aviso cuando termine."
-        )
-        args = ["video_analyzer.py", "--url", param.strip()]
-    else:
-        try:
-            max_videos = int(param)
-        except ValueError:
-            max_videos = 5
-        await ctx.send(
-            f"📺 Analizando los últimos **{max_videos}** videos de Keo...\n"
-            "Esto puede tardar unos minutos. Te aviso cuando termine."
-        )
-        args = ["video_analyzer.py", "--max", str(max_videos)]
-
-    log.info("Starting video analyzer subprocess: python %s", " ".join(args))
-    await ctx.send("⚙️ Ejecutando script de análisis en el servidor...")
-
-    try:
-        # Run the analyzer script as a subprocess
-        process = await asyncio.create_subprocess_exec(
-            "python",
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(Path(__file__).parent),
-        )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=600)
-
-        log.info("Subprocess finished with return code: %d", process.returncode)
-
-        stdout_str = stdout.decode("utf-8", errors="replace") if stdout else ""
-        stderr_str = stderr.decode("utf-8", errors="replace") if stderr else ""
-
-        if stdout_str:
-            log.info("Analyzer stdout:\n%s", stdout_str)
-        if stderr_str:
-            log.warning("Analyzer stderr:\n%s", stderr_str)
-
-        if process.returncode == 0:
-            if is_url:
-                await ctx.send(
-                    "✅ ¡Análisis del video completado con éxito! Se ha agregado a mi base de conocimiento. 🧠"
-                )
-            else:
-                # Count analyzed videos
-                knowledge_file = Path(__file__).parent / "video_knowledge.json"
-                count = 0
-                if knowledge_file.exists():
-                    data = json.loads(knowledge_file.read_text(encoding="utf-8"))
-                    count = len(data.get("videos", {}))
-
-                await ctx.send(
-                    f"✅ ¡Análisis completado! Ahora tengo **{count}** videos en mi base de conocimiento.\n"
-                    "Ya puedo responder preguntas sobre el contenido de Keo 🧠"
-                )
-        else:
-            error_msg = stderr_str if stderr_str else "Error desconocido"
-            await ctx.send(
-                f"❌ Error durante el análisis (Código de salida: {process.returncode}):\n"
-                f"```\n{error_msg[:1800]}\n```"
-            )
-
-    except asyncio.TimeoutError:
-        log.error("Video analyzer subprocess timed out.")
-        await ctx.send(
-            "⏰ El análisis tardó demasiado (límite de 10 minutos) y fue cancelado."
-        )
-    except Exception as e:
-        log.error("Failed to run video analyzer: %s", e)
-        await ctx.send(f"❌ Error al ejecutar el script de análisis: {e}")
-
-
 @bot.command(name="status")
 async def status_command(ctx: commands.Context):
     """Show bot status including API usage statistics."""
     total_history = sum(len(h) for h in channel_history.values())
-
-    # Count analyzed videos
-    knowledge_file = Path(__file__).parent / "video_knowledge.json"
-    video_count = 0
-    if knowledge_file.exists():
-        try:
-            data = json.loads(knowledge_file.read_text(encoding="utf-8"))
-            video_count = len(data.get("videos", {}))
-        except Exception:
-            pass
 
     # Calculate current RPM / TPM
     global request_history, token_history
@@ -990,8 +600,6 @@ async def status_command(ctx: commands.Context):
     embed.add_field(
         name="Latencia", value=f"{round(bot.latency * 1000)}ms", inline=True
     )
-    embed.add_field(name="Videos analizados", value=str(video_count), inline=True)
-
     embed.add_field(
         name="Canales activos", value=str(len(channel_history)), inline=True
     )

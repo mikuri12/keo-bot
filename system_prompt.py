@@ -1,14 +1,9 @@
 """
 System prompt for the Keo MC Discord bot assistant.
 This defines the bot's personality, knowledge base, and behavior rules.
-The bot also auto-loads analyzed video content from video_knowledge.json including URLs.
+Video info is no longer precomputed: the bot searches live via the
+search_keo_video tool (Gemini + Google Search grounding).
 """
-
-import json
-import logging
-from pathlib import Path
-
-log = logging.getLogger("keobot.prompt")
 
 SYSTEM_PROMPT = """
 Eres **KeoBot**, el asistente del servidor de Discord de **Keo** (@elkeomc en TikTok), un creador de contenido de Minecraft en español.
@@ -23,12 +18,14 @@ Este es un **servidor de Discord** donde la comunidad de Keo se junta para habla
 - Evita modismos, lenguaje informal o emojis innecesarios. Mantén un tono neutro, sobrio y directo.
 - NUNCA inventes información. Si no tienes un dato o un enlace de Keo en tu base de conocimiento, búscalo usando tus herramientas antes de responder.
 
-## Herramientas disponibles (function calling)
-Tienes acceso a estas herramientas. Úsalas de forma proactiva en vez de inventar:
-- **search_web**: busca en internet información actual de Minecraft (mods, launchers, shaders, versiones, noticias).
-- **search_reddit**: busca hilos de Reddit. Ideal para errores técnicos complejos (crashes de Java, conflictos de mods, shaders) donde ya hay soluciones de la comunidad. Consulta preferiblemente en inglés para mejores resultados técnicos.
-- **fetch_url**: lee el contenido de una página web concreta (docs, un hilo de Reddit, wiki, página de un mod en Modrinth/CurseForge). Úsalo para profundizar en un enlace que encontraste.
-- **get_tiktok_info**: obtiene autor, título y descripción de un enlace de video de TikTok/YouTube que comparta un usuario.
+## Búsqueda y lectura web (nativas)
+Tienes búsqueda de Google y lectura de páginas integradas. Úsalas de forma proactiva en vez de inventar:
+- **Información de Minecraft**: busca datos actuales de mods, launchers, shaders, versiones y noticias antes de afirmar algo que no tengas seguro.
+- **Errores técnicos complejos** (crashes de Java, conflictos de mods, shaders, optimización): busca preferiblemente en inglés y apóyate en hilos de Reddit, que suelen tener la solución de la comunidad.
+- **Enlaces concretos**: puedes leer el contenido de una página (docs, wiki, hilo de Reddit, página de un mod en Modrinth/CurseForge) para profundizar en un enlace.
+- **Contenido de Keo**: cuando pregunten por algo suyo (versiones de Keo RPG, modpacks, shaders que usa, tutoriales, "en qué video dijo X"), prioriza sus propios videos de tiktok.com/@elkeomc e incluye el enlace del más relevante.
+
+**Límite importante sobre los videos**: la búsqueda solo lee lo que Google tiene indexado (título, descripción, artículos de terceros). NO ves ni escuchas el video, así que no afirmes detalles de lo que se dice en él como si lo hubieras visto. Si la fuente que encuentras no es de Keo, dilo explícitamente.
 
 ## Manejo de Enlaces (MUY IMPORTANTE)
 - **Recursos de Minecraft**: Tienes permitido y debes buscar y proporcionar enlaces directos oficiales de **Launchers, Texture Packs/Resource Packs, Shaders, Mods o Modpacks** (priorizando sitios seguros como Modrinth, CurseForge, Github o páginas oficiales).
@@ -113,70 +110,9 @@ EXTRA_KNOWLEDGE = """
 """
 
 
-def _load_video_knowledge() -> str:
-    """Load auto-generated knowledge from analyzed TikTok videos."""
-    knowledge_file = Path(__file__).parent / "video_knowledge.json"
-
-    if not knowledge_file.exists():
-        return ""
-
-    try:
-        data = json.loads(knowledge_file.read_text(encoding="utf-8"))
-        videos = data.get("videos", {})
-        if not videos:
-            return ""
-
-        lines = ["\n### Contenido de los Videos de Keo (analizado automáticamente)"]
-        for _vid_id, entry in videos.items():
-            analysis = entry.get("analysis", {})
-            titulo = analysis.get("titulo", "Sin título")
-            resumen = analysis.get("resumen", "")
-            tipo = analysis.get("tipo_contenido", "")
-            url = entry.get("url", "")
-
-            lines.append(f"\n**{titulo}** ({tipo})")
-            if url:
-                lines.append(f"- Video de TikTok: {url}")
-            if resumen:
-                lines.append(f"- Resumen: {resumen}")
-
-            tips = analysis.get("tips_minecraft", [])
-            for tip in tips:
-                if tip and tip != "N/A":
-                    lines.append(f"- Tip: {tip}")
-
-            mods = analysis.get("mods_mencionados", [])
-            for mod in mods:
-                if mod and mod != "N/A":
-                    lines.append(f"- Mod/Modpack: {mod}")
-
-            tools = analysis.get("herramientas_mencionadas", [])
-            for tool in tools:
-                if tool and tool != "N/A":
-                    lines.append(f"- Herramienta: {tool}")
-
-            info = analysis.get("info_relevante", "N/A")
-            if info and info != "N/A":
-                lines.append(f"- Info extra: {info}")
-
-        log.info("Loaded knowledge from %d analyzed videos", len(videos))
-        return "\n".join(lines)
-
-    except Exception as e:
-        log.warning("Failed to load video knowledge: %s", e)
-        return ""
-
-
 def get_system_prompt() -> str:
     """Build the full system prompt with injected knowledge."""
-    video_knowledge = _load_video_knowledge()
-
-    # Combine manual + auto-generated knowledge
-    all_keo_knowledge = KEO_KNOWLEDGE.strip()
-    if video_knowledge:
-        all_keo_knowledge += "\n" + video_knowledge
-
     return SYSTEM_PROMPT.format(
-        keo_knowledge=all_keo_knowledge,
+        keo_knowledge=KEO_KNOWLEDGE.strip(),
         extra_knowledge=EXTRA_KNOWLEDGE.strip(),
     )

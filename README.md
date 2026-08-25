@@ -1,6 +1,6 @@
 # 🤖 KeoBot - Asistente de Discord para la comunidad de Keo
 
-Bot de Discord que funciona como asistente para el servidor de Minecraft de **Keo** (@elkeomc). Usa **NVIDIA NIM** con el modelo **Kimi K2.5** (moonshotai/kimi-k2.5) para responder preguntas sobre Minecraft, mods, PrismLauncher, y el contenido de Keo. También puede **analizar imágenes** que le envíes mencionándolo o por DM.
+Bot de Discord que funciona como asistente para el servidor de Minecraft de **Keo** (@elkeomc). Usa **Gemini** (`gemini-3.6-flash`) para responder preguntas sobre Minecraft, mods, PrismLauncher, y el contenido de Keo, con búsqueda de Google y lectura de páginas nativas. También puede **analizar imágenes** que le envíes mencionándolo o por DM.
 
 ## ✨ Características
 
@@ -9,7 +9,7 @@ Bot de Discord que funciona como asistente para el servidor de Minecraft de **Ke
 - 📺 Base de conocimiento editable con info de los videos de Keo
 - 🧠 Memoria de conversación por canal
 - 🛡️ Filtro de contenido (solo responde temas de Minecraft/server)
-- ⚡ Respuestas rápidas con Kimi K2.5 vía NVIDIA NIM
+- ⚡ Respuestas con Gemini (`gemini-3.6-flash`), un solo proveedor
 - 🚀 Listo para deploy en cualquier host con Python
 
 ## 🛠️ Setup Local
@@ -17,7 +17,7 @@ Bot de Discord que funciona como asistente para el servidor de Minecraft de **Ke
 ### 1. Requisitos previos
 - Python 3.11+
 - Una cuenta de Discord con acceso al [Developer Portal](https://discord.com/developers/applications)
-- Una API key de NVIDIA NIM desde [build.nvidia.com](https://build.nvidia.com)
+- Una API key de Gemini desde [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
 
 ### 2. Crear el Bot en Discord
 1. Ve a https://discord.com/developers/applications
@@ -53,7 +53,7 @@ Variables requeridas:
 - `NVIDIA_MODEL` — modelo a usar (por defecto: `moonshotai/kimi-k2.5`)
 
 Variables opcionales:
-- `GEMINI_API_KEY` — solo para el analizador de videos (video_analyzer.py)
+- `GEMINI_API_KEY` — para la tool `search_keo_video` (Google Search grounding)
 - `FIRECRAWL_API_KEY` — para búsquedas web en tiempo real
 - `ALLOWED_CHANNELS` — IDs de canales donde responder (vacío = todos)
 - `ADMIN_ROLE` — nombre del rol de admin
@@ -81,20 +81,43 @@ pip install -r requirements.txt
 python bot.py
 ```
 
-### Wispbyte o cualquier host para workers de Python
-1. Sube el repo a GitHub
-2. Importa o sube los archivos del repositorio
-3. Agrega las variables de entorno en el dashboard del proyecto:
-   - `DISCORD_TOKEN` = tu token del bot
-   - `NVIDIA_API_KEY` = tu API key de NVIDIA NIM
-   - `NVIDIA_BASE_URL` = `https://integrate.api.nvidia.com/v1` (o tu gateway custom)
-   - `NVIDIA_MODEL` = `moonshotai/kimi-k2.5`
-   - `ALLOWED_CHANNELS` = (opcional) IDs de canales separados por coma
-   - `ADMIN_ROLE` = (opcional) nombre del rol de admin
-4. Configura el comando de inicio como `python bot.py`
+### Wispbyte (host actual)
 
-El host debe permitir procesos permanentes. Los servicios web que se suspenden por
-inactividad no son adecuados para la conexión persistente de Discord.
+Wispbyte no usa archivos de config tipo `Procfile`: todo se configura desde el
+panel del cliente. No hace falta `railway.toml` ni nada equivalente.
+
+**1. Traer el código** — sidebar del server → **General → GitHub**:
+- *Repository*: URL del repo y branch
+- *Authentication*: usuario + token (solo si el repo es privado)
+- *Options*: activa **Auto-update on startup** para que haga pull al arrancar
+- Pulsa **Clone** la primera vez, **Pull** para actualizar
+
+**2. Runtime y arranque** — sidebar → **Startup**:
+- *Docker Image*: elige la imagen de **Python**
+- *Startup Command*: `python bot.py`
+- *Additional Python Packages*: las deps de `requirements.txt`
+
+**3. Secretos** — misma página, sección **Server Configuration**. Ponlos aquí
+como variables de entorno, **no** subas el `.env` al file manager:
+- `DISCORD_TOKEN` = token del bot
+- `NVIDIA_API_KEY` = API key de NVIDIA NIM
+- `GEMINI_API_KEY` = API key de Google AI Studio (tool `search_keo_video`)
+- `FIRECRAWL_API_KEY` = API key de Firecrawl (búsqueda web)
+- `NVIDIA_BASE_URL` = `https://integrate.api.nvidia.com/v1` (o gateway custom)
+- `NVIDIA_MODEL` = `moonshotai/kimi-k2.5`
+- `GEMINI_MODEL` = `gemini-3.7-flash`
+- `ALLOWED_CHANNELS` = (opcional) IDs de canales separados por coma
+- `ADMIN_ROLE` = (opcional) nombre del rol de admin
+
+**Límites del plan free a tener en cuenta:**
+- **Un solo bot de Discord por server.** Si necesitas otro, crea otro server.
+- **IP compartida** en los nodos free: puedes chocar con los rate limits de
+  Discord. La KB de Wispbyte tiene una guía dedicada a esto; el mitigado es
+  IPv4 dedicada en premium.
+- **SFTP solo en premium.** En free se usa el file manager del panel.
+
+El bot no necesita binarios externos (ni `yt-dlp` ni `ffmpeg`) ni abre
+subprocesos, así que la imagen de Python pelada es suficiente.
 
 ## 📝 Uso
 
@@ -116,9 +139,22 @@ KeoBot puede analizar imágenes que le envíes de dos formas:
 
 Soporta PNG, JPG, JPEG, WebP y GIF (máximo 4 imágenes por mensaje). Solo tienes que mencionarlo o escribirle por DM con la imagen adjunta, y Kimi K2.5 la analizará y responderá.
 
-## 📺 Agregar info de videos de Keo
+## 📺 Info de videos de Keo
 
-Edita la variable `KEO_KNOWLEDGE` en `system_prompt.py`:
+Hay dos capas y conviene no confundirlas:
+
+**1. Búsqueda en vivo (automática).** La tool `search_keo_video` consulta Google
+Search vía grounding de Gemini y devuelve el enlace del video más relevante con
+sus fuentes. El modelo la llama solo cuando alguien pregunta algo de Keo
+("¿cuál es la última versión de Keo RPG?"). No hay que mantener nada.
+
+> Ojo: el grounding lee lo que Google tiene **indexado** (título, descripción,
+> artículos de terceros). **No ve ni escucha el video.** Tampoco garantiza que
+> la fuente sea de Keo, por eso la tool pide explícitamente avisar cuando la
+> fuente no es suya — revisa el enlace antes de darlo por bueno.
+
+**2. Base de conocimiento manual (curada).** Para datos que quieras fijos y
+fiables, edita `KEO_KNOWLEDGE` en `system_prompt.py`:
 
 ```python
 KEO_KNOWLEDGE = """
@@ -126,9 +162,10 @@ KEO_KNOWLEDGE = """
 - La IP del server es: play.keomc.com
 - En su video del 10 de junio, Keo hizo una granja de hierro automática
 - Keo recomienda usar Sodium + Fabric para mejor rendimiento
-- Las reglas del server: no grief, no hack, ser respetuoso
+- Las reglas del server: no grief, no modify, ser respetuoso
 """
 ```
+
 
 ## 📄 Licencia
 
